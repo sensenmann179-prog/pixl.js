@@ -1,0 +1,202 @@
+# STUDIO_WF_VERSION=2.0
+name: Pixl.js LCD - One-Click Update Builder v2
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_branch:
+        description: 'Ziel-Branch im Fork'
+        required: true
+        default: 'pure-amiibo-lcd'
+      include_pr_478:
+        description: 'PR #478: LCD Fast Wakeup / RAM1 Fix'
+        type: boolean
+        default: true
+      include_pr_482:
+        description: 'PR #482: LCD Kontrast-Minimum 60 auf 45'
+        type: boolean
+        default: true
+      include_pr_483:
+        description: 'PR #483: Sleep-Level Option'
+        type: boolean
+        default: true
+      include_pr_440:
+        description: 'PR #440: Aktualisierte Amiibo-Datenbank'
+        type: boolean
+        default: true
+      include_pr_468:
+        description: 'PR #468: Firmware-Groessenoptimierung'
+        type: boolean
+        default: true
+      extra_prs:
+        description: 'Zusaetzliche PR-Nummern (kommagetrennt, optional)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  prepare-source:
+    name: 1. Fixes & Amiibo-DB sicher zusammenfuehren
+    runs-on: ubuntu-latest
+    outputs:
+      head_sha: ${{ steps.merge.outputs.head_sha }}
+      base_sha: ${{ steps.merge.outputs.base_sha }}
+      branch_name: ${{ inputs.target_branch }}
+    steps:
+      - name: Fork auschecken
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Upstream develop holen & PRs sicher mergen
+        id: merge
+        shell: bash
+        env:
+          TARGET_BRANCH: ${{ inputs.target_branch }}
+          INC_478: ${{ inputs.include_pr_478 }}
+          INC_482: ${{ inputs.include_pr_482 }}
+          INC_483: ${{ inputs.include_pr_483 }}
+          INC_440: ${{ inputs.include_pr_440 }}
+          INC_468: ${{ inputs.include_pr_468 }}
+          EXTRA_PRS: ${{ inputs.extra_prs }}
+        run: |
+          set -euo pipefail
+          git config user.name "PixlJS LCD Update Studio v2"
+          git config user.email "studio@local.invalid"
+
+          git remote add upstream https://github.com/solosky/pixl.js.git || git remote set-url upstream https://github.com/solosky/pixl.js.git
+          git fetch upstream develop
+
+          git checkout -B "$TARGET_BRANCH" upstream/develop
+          BASE_SHA=$(git rev-parse HEAD)
+          echo "base_sha=$BASE_SHA" >> "$GITHUB_OUTPUT"
+
+          STATUS_FILE="/tmp/pr_status.txt"
+          : > "$STATUS_FILE"
+
+          merge_pr() {
+            local pr="$1"
+            local label="$2"
+            local enabled="$3"
+            if [ "$enabled" != "true" ]; then
+              echo "| #$pr | $label | Uebersprungen |" >> "$STATUS_FILE"
+              return 0
+            fi
+            if ! git fetch upstream "pull/${pr}/head:pr-${pr}" --force; then
+              echo "| #$pr | $label | Abruf fehlgeschlagen |" >> "$STATUS_FILE"
+              return 0
+            fi
+            if git merge-base --is-ancestor "pr-${pr}" HEAD; then
+              echo "| #$pr | $label | Bereits in develop enthalten |" >> "$STATUS_FILE"
+              return 0
+            fi
+            if git merge "pr-${pr}" --no-edit; then
+              echo "| #$pr | $label | Sauber integriert |" >> "$STATUS_FILE"
+            else
+              local conflicts
+              conflicts=$(git diff --name-only --diff-filter=U | tr '\n' ',' | sed 's/,$//')
+              git merge --abort || true
+              echo "| #$pr | $label | Konflikt (zurueckgerollt): $conflicts |" >> "$STATUS_FILE"
+            fi
+          }
+
+          merge_pr 478 "LCD Fast Wakeup / RAM1 Erhalt" "$INC_478"
+          merge_pr 482 "LCD Kontrast-Minimum 60 auf 45" "$INC_482"
+          merge_pr 483 "Sleep-Level Option" "$INC_483"
+          merge_pr 440 "Aktualisierte Amiibo-Datenbank" "$INC_440"
+          merge_pr 468 "Firmware-Groessenoptimierung" "$INC_468"
+
+          if [ -n "$EXTRA_PRS" ]; then
+            IFS=',' read -ra EXTRAS <<< "$EXTRA_PRS"
+            for raw_pr in "${EXTRAS[@]}"; do
+              clean_pr=$(echo "$raw_pr" | tr -cd '0-9')
+              if [ -n "$clean_pr" ]; then
+                merge_pr "$clean_pr" "Benutzer-PR #$clean_pr" "true"
+              fi
+            done
+          fi
+
+          CRITICAL_HITS=$(git diff --name-only "${BASE_SHA}..HEAD" | grep -iE '(bootloader|\.ld$|flash_placement|softdevice|mbr|uicr)' || true)
+          if [ -n "$CRITICAL_HITS" ]; then
+            echo "::error::ANTI-BRICK-STOPP: Kritische Bootloader-/Linker-Dateien veraendert: $CRITICAL_HITS"
+            exit 1
+          fi
+
+          git push --force origin "HEAD:refs/heads/${TARGET_BRANCH}"
+          HEAD_SHA=$(git rev-parse HEAD)
+          echo "head_sha=$HEAD_SHA" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "## 1. Quellcode-Check bestanden (Anti-Brick OK)"
+            echo "| PR | Modul | Status |"
+            echo "| :--- | :--- | :--- |"
+            cat "$STATUS_FILE"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build-lcd-firmware:
+    name: 2. LCD-Firmware kompilieren & verifizieren
+    needs: prepare-source
+    runs-on: ubuntu-latest
+    container: solosky/nrf52-sdk:latest
+    steps:
+      - name: Vorbereiteten Branch auschecken (inkl. Submodules)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare-source.outputs.head_sha }}
+          submodules: 'true'
+
+      - name: LCD-Firmware kompilieren (BOARD=LCD)
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory '*' || true
+          chown -R root:root . || true
+          cd fw
+          make all RELEASE=1 APP_VERSION=$GITHUB_RUN_NUMBER BOARD=LCD
+
+      - name: OTA-Paket verifizieren (Anti-Brick-Pruefung)
+        run: |
+          set -euo pipefail
+          OTA_FILE="fw/_build/pixjs_ota_v${GITHUB_RUN_NUMBER}.zip"
+          if [ ! -f "$OTA_FILE" ]; then
+            echo "::error::OTA-Datei nicht gefunden: $OTA_FILE"
+            exit 1
+          fi
+          python3 - "$OTA_FILE" << 'PYEOF'
+          import sys, zipfile, json
+          path = sys.argv[1]
+          with zipfile.ZipFile(path, "r") as z:
+              bad = z.testzip()
+              if bad is not None:
+                  raise SystemExit(f"CRC-Fehler in {bad}")
+              m = json.loads(z.read("manifest.json").decode("utf-8"))
+              keys = list(m.get("manifest", {}).keys())
+              print("manifest.json keys:", keys)
+              for k in keys:
+                  if "bootloader" in k.lower() or "softdevice" in k.lower() or "mbr" in k.lower():
+                      raise SystemExit(f"ANTI-BRICK-STOPP: Verbotener Bereich {k}")
+              if "application" not in keys:
+                  raise SystemExit("Kein application-Bereich in manifest.json")
+              app = m["manifest"]["application"]
+              bin_info = z.getinfo(app["bin_file"])
+              dat_info = z.getinfo(app["dat_file"])
+              print(f"VERIFIZIERT OK: {app['bin_file']} ({bin_info.file_size} B), {app['dat_file']} ({dat_info.file_size} B)")
+          PYEOF
+          mkdir -p out_ota out_full
+          cp "$OTA_FILE" out_ota/
+          cp fw/_build/pixljs.hex fw/_build/pixljs_all.hex fw/_build/bootloader.hex "$OTA_FILE" out_full/ || true
+
+      - name: Fertige LCD-OTA-ZIP bereitstellen
+        uses: actions/upload-artifact@v4
+        with:
+          name: pixljs_lcd_ota_ready
+          path: out_ota/pixjs_ota_v*.zip
+          retention-days: 30
+
+      - name: Komplettpaket LCD bereitstellen (inkl. HEX-Backup)
+        uses: actions/upload-artifact@v4
+        with:
+          name: pixljs_fw_LCD
+          path: out_full/*
+          retention-days: 30
